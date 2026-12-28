@@ -347,6 +347,7 @@ with col_k1:
     travel_mm = travel_in * IN_TO_MM if unit_len == "Inches (\")" else float(travel_in)
 
 calc_lr_start = travel_mm / stroke_mm if stroke_mm > 0 else 0
+sag_lr = None  # Optional measured leverage at the sag point
 
 with col_k2:
     adv_kinematics = st.checkbox("Advanced Kinematics", value=is_db_bike)
@@ -363,6 +364,14 @@ with col_k2:
         lr_start = st.number_input("LR Start Rate", 1.5, 4.0, float(raw_lr_start), 0.05, format="%0.2f")
         prog_pct = st.number_input("Progression (%)", -10.0, 60.0, float(raw_prog), 0.1, format="%0.1f")
         calc_lr_start = lr_start
+        # The key includes the bike, so one bike's value is never carried over to another
+        sag_lr = st.number_input(
+            "Leverage at sag (optional)", 1.5, 4.5, value=None, step=0.05, format="%0.2f",
+            placeholder="Leave empty to estimate",
+            key=f"sag_lr_{selected_model if is_db_bike else 'manual'}",
+            help="Use this if you know the frame's leverage ratio at the sag point. Some frames rise before they fall, "
+                 "so the estimate from start leverage and progression comes out too soft. Use the value for your target sag."
+        )
 
 # --- SPRING SELECTION ---
 st.header("4. Spring Compatibility & Selection")
@@ -385,7 +394,12 @@ with st.container():
 # 4. CALCULATIONS
 # ==========================================================
 total_drop = calc_lr_start * (prog_pct / 100)
-effective_lr = calc_lr_start - (total_drop * (target_sag / 100)) if adv_kinematics else travel_mm / stroke_mm
+if sag_lr is not None:
+    effective_lr = sag_lr
+elif adv_kinematics:
+    effective_lr = calc_lr_start - (total_drop * (target_sag / 100))
+else:
+    effective_lr = travel_mm / stroke_mm
 eff_rider_kg = rider_kg + (gear_kg * COUPLING_COEFFS[category])
 
 rear_load_lbs = max(0, (sprung_mass_kg * (final_bias_calc / 100))) * KG_TO_LB
@@ -404,6 +418,9 @@ if raw_rate > 0:
     sag_val = stroke_mm * (target_sag / 100)
     sag_display = sag_val if unit_len == "Millimetres (mm)" else sag_val * MM_TO_IN
     res_c2.metric("Target Sag", f"{target_sag:.1f}% ({sag_display:.2f} {u_len_label})")
+
+    lr_source = "entered by you" if sag_lr is not None else "estimated"
+    st.caption(f"Leverage used at sag: {effective_lr:.2f} ({lr_source})")
 
     current_rate = int(round(raw_rate / 25) * 25)
     active_range = ""
@@ -504,6 +521,7 @@ if raw_rate > 0:
         pdf.cell(200, 8, f"Bike: {bike_model_log}", ln=True)
         pdf.cell(200, 8, f"Sprung Mass: {sprung_mass_kg:.1f} kg | Unsprung: {unsprung_kg:.1f} kg", ln=True)
         pdf.cell(200, 8, f"Calculated Rear Load: {rear_load_lbs:.1f} lbs", ln=True)
+        pdf.cell(200, 8, f"Leverage at sag: {effective_lr:.2f} ({'entered' if sag_lr is not None else 'estimated'})", ln=True)
         pdf.cell(200, 8, f"Mathematical Baseline: {int(raw_rate)} lbs/in", ln=True)
         
         pdf.ln(5); pdf.set_font("Arial", 'B', 12); pdf.cell(200, 10, "2. Setup Guide", ln=True)
