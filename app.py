@@ -103,10 +103,29 @@ def analyze_spring_compatibility(progression_pct, has_hbo):
         analysis["Progressive"]["status"] = "OK Optimal"; analysis["Progressive"]["msg"] = "Essential to compensate for lack of ramp-up."
     return analysis
 
-def update_bias_from_category():
+def stroke_choices(db_stroke):
+    """Return (options, index, locked) for the mm stroke selector.
+    A listed bike uses its own database stroke, even if it is not a common size."""
+    if db_stroke is not None and db_stroke > 0:  # False for NaN
+        options = sorted(set(COMMON_STROKES + [float(db_stroke)]))
+        return options, options.index(float(db_stroke)), True
+    return COMMON_STROKES, COMMON_STROKES.index(62.5), False
+
+def nearest_sprindex_range(rate, ranges):
+    """Closest range when the calculated rate is outside everything Sprindex makes."""
+    def gap(r_str):
+        low, high = map(int, r_str.split("-"))
+        return max(low - rate, rate - high, 0)
+    return min(ranges, key=gap)
+
+def recommended_bias(cat):
+    """Category rear bias plus the rider skill adjustment."""
+    skill_level = st.session_state.get("skill_select", "Intermediate")
+    return CATEGORY_DATA[cat]["bias"] + SKILL_MODIFIERS[skill_level]["bias"]
+
+def update_bias():
     if 'category_select' in st.session_state:
-        cat = st.session_state.category_select
-        st.session_state.rear_bias_slider = CATEGORY_DATA[cat]["bias"]
+        st.session_state.rear_bias_slider = recommended_bias(st.session_state.category_select)
 
 def update_category_from_bike():
     selected_model = st.session_state.bike_selector
@@ -122,7 +141,7 @@ def update_category_from_bike():
         elif t < 185: cat_name = cat_keys[4]
         else: cat_name = cat_keys[5]
         st.session_state.category_select = cat_name
-        st.session_state.rear_bias_slider = CATEGORY_DATA[cat_name]["bias"]
+        st.session_state.rear_bias_slider = recommended_bias(cat_name)
 
 # ==========================================================
 # 3. UI MAIN
@@ -149,7 +168,7 @@ u_len_label = "in" if unit_len == "Inches (\")" else "mm"
 # --- RIDER PROFILE ---
 st.header("1. Rider Profile")
 col_r1, col_r2 = st.columns(2)
-with col_r1: skill = st.selectbox("Rider Skill", SKILL_LEVELS, index=2)
+with col_r1: skill = st.selectbox("Rider Skill", SKILL_LEVELS, index=2, key="skill_select", on_change=update_bias)
 with col_r2:
     if unit_mass == "UK Hybrid (st & kg)":
         stone = st.number_input("Rider Weight (st)", 5.0, 20.0, 11.0, 0.5, format="%0.1f")
@@ -213,7 +232,7 @@ category = st.selectbox(
     options=list(CATEGORY_DATA.keys()), 
     format_func=lambda x: f"{x} ({CATEGORY_DATA[x]['desc']})",
     key='category_select', 
-    on_change=update_bias_from_category
+    on_change=update_bias
 )
 defaults = CATEGORY_DATA[category]
 
@@ -238,7 +257,10 @@ with col_inputs:
         st.info(f"**Estimated Bike Weight:** {bike_display_val:.1f} {u_mass_label}")
     else:
         f_size = st.selectbox("Frame Size", size_options, index=3, key="shared_f_size") 
-        bike_input = st.number_input(f"Bike Weight ({u_mass_label})", 7.0, 45.0, float(defaults["bike_mass_def_kg"]) + (EBIKE_WEIGHT_PENALTY_KG if is_ebike else 0.0), 0.1, format="%0.1f")
+        # Defaults and limits are stored in kg, so convert them to the unit on screen
+        mass_factor = KG_TO_LB if unit_mass == "North America (lbs)" else 1.0
+        bike_default_kg = float(defaults["bike_mass_def_kg"]) + (EBIKE_WEIGHT_PENALTY_KG if is_ebike else 0.0)
+        bike_input = st.number_input(f"Bike Weight ({u_mass_label})", round(7.0 * mass_factor, 1), round(45.0 * mass_factor, 1), round(bike_default_kg * mass_factor, 1), 0.1, format="%0.1f")
         bike_kg = float(bike_input * LB_TO_KG if unit_mass == "North America (lbs)" else bike_input)
         bike_weight_source = "Manual"
         
@@ -265,14 +287,16 @@ with col_inputs:
         u_display_val = unsprung_kg if unit_mass != "North America (lbs)" else unsprung_kg * KG_TO_LB
         st.info(f"**Estimated Unsprung Mass:** {u_display_val:.2f} {u_mass_label}")
     else:
-        unsprung_input = st.number_input(f"Unsprung ({u_mass_label})", 0.0, 25.0, 4.27 + (2.0 if is_ebike else 0.0), 0.01, format="%0.2f")
+        mass_factor = KG_TO_LB if unit_mass == "North America (lbs)" else 1.0
+        unsprung_default_kg = 4.27 + (2.0 if is_ebike else 0.0)
+        unsprung_input = st.number_input(f"Unsprung ({u_mass_label})", 0.0, round(25.0 * mass_factor, 2), round(unsprung_default_kg * mass_factor, 2), 0.01, format="%0.2f")
         unsprung_kg = float(unsprung_input * LB_TO_KG if unit_mass == "North America (lbs)" else unsprung_input)
         unsprung_source = "Manual"
 
 with col_summary:
     st.subheader("Dynamic Mass Distribution")
     if 'rear_bias_slider' not in st.session_state: 
-        st.session_state.rear_bias_slider = defaults["bias"]
+        st.session_state.rear_bias_slider = recommended_bias(category)
     
     st.markdown(f"**Category Base:** {defaults['bias']}%")
     st.markdown(f"**Skill Recommendation:** {SKILL_MODIFIERS[skill]['bias']:+d}% ({skill})")
@@ -306,15 +330,19 @@ else:
     raw_travel, raw_stroke, raw_prog, raw_lr_start = 165.0, 62.5, float(defaults["progression"]), float(defaults["lr_start"])
 
 with col_k1:
-    # Cast to integer and set format to %d to remove decimals and avoid type mismatch warnings
-    travel_val = int(raw_travel if unit_len == "Millimetres (mm)" else raw_travel * MM_TO_IN)
-    travel_in = st.number_input(f"Rear Travel ({u_len_label})", 0, 300, travel_val, 1, format="%d")
+    if unit_len == "Inches (\")":
+        # Inches need decimals: 160 mm is 6.30 in, not 6 in
+        travel_in = st.number_input(f"Rear Travel ({u_len_label})", 0.0, 12.0, float(raw_travel * MM_TO_IN), 0.1, format="%0.2f")
+    else:
+        # Whole millimetres: integer value, step and format avoid type mismatch warnings
+        travel_in = st.number_input(f"Rear Travel ({u_len_label})", 0, 300, int(raw_travel), 1, format="%d")
     
     if unit_len == "Inches (\")":
-        stroke_in = st.number_input(f"Shock Stroke ({u_len_label})", 1.5, 5.0, float(raw_stroke * MM_TO_IN), 0.1, disabled=is_db_bike, format="%0.2f")
+        stroke_in = st.number_input(f"Shock Stroke ({u_len_label})", 1.0, 5.0, float(raw_stroke * MM_TO_IN), 0.1, disabled=is_db_bike, format="%0.2f")
         stroke_mm = stroke_in * IN_TO_MM
     else:
-        stroke_mm = st.selectbox(f"Shock Stroke ({u_len_label})", COMMON_STROKES, index=COMMON_STROKES.index(62.5), disabled=is_db_bike)
+        stroke_options, stroke_index, stroke_locked = stroke_choices(raw_stroke if is_db_bike else None)
+        stroke_mm = st.selectbox(f"Shock Stroke ({u_len_label})", stroke_options, index=stroke_index, disabled=stroke_locked)
     
     travel_mm = travel_in * IN_TO_MM if unit_len == "Inches (\")" else float(travel_in)
 
@@ -400,6 +428,10 @@ if raw_rate > 0:
             st.warning(f"Calculated rate ({int(raw_rate)} lbs) falls between hardware ranges.")
             active_range = st.radio("Select hardware preference:", gap_neighbors)
         
+        elif not found_match:
+            active_range = nearest_sprindex_range(raw_rate, ranges)
+            st.error(f"No Sprindex in this size covers {int(raw_rate)} lbs/in. The closest is {active_range}, shown below for comparison only. Consider a standard spring.")
+
         low_bound, high_bound = map(int, active_range.split("-"))
         step = 5 if "DH" not in family else 10
         st.subheader(f"Sprindex Range Mapping ({active_range} lbs)")
@@ -480,7 +512,8 @@ if raw_rate > 0:
         if "Sprindex" in spring_type_sel:
             pdf_family = "XC/Trail (55mm)" if stroke_mm <= 55 else "Enduro (65mm)" if stroke_mm <= 65 else "DH (75mm)"
             pdf.cell(200, 8, f"Hardware Family: {pdf_family}", ln=True)
-            pdf.cell(200, 8, f"Recommended Range: {active_range} lbs", ln=True)
+            range_label = "Recommended Range" if found_match or gap_neighbors else "No Sprindex covers this rate. Closest range"
+            pdf.cell(200, 8, f"{range_label}: {active_range} lbs", ln=True)
         elif "Progressive Spring" in spring_type_sel:
             pdf.cell(200, 8, f"Recommended Model: {closest_prog['model']}", ln=True)
             pdf.cell(200, 8, f"Ramp-up: +{closest_prog['prog']}%", ln=True)
