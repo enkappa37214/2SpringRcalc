@@ -118,6 +118,21 @@ def nearest_sprindex_range(rate, ranges):
         return max(low - rate, rate - high, 0)
     return min(ranges, key=gap)
 
+def start_leverage_from_average(avg_lr, prog_pct):
+    """Start leverage of a straight falling curve with this average and progression."""
+    return avg_lr / (1 - prog_pct / 200)
+
+def leverage_at_sag(start_lr, prog_pct, sag_pct):
+    """Leverage at a given shock sag, assuming it falls in a straight line."""
+    return start_lr * (1 - (prog_pct / 100) * (sag_pct / 100))
+
+def rate_from_measured_sag(current_rate, measured_mm, preload_mm, target_mm, lr_correction):
+    """Spring rate that reaches the target sag without preload.
+    The current spring acts as a scale: its force at the measured sag already includes
+    the real rider, bike, weight distribution and leverage."""
+    spring_force = current_rate * (measured_mm + preload_mm)
+    return spring_force * lr_correction / target_mm
+
 def recommended_bias(cat):
     """Category rear bias plus the rider skill adjustment."""
     skill_level = st.session_state.get("skill_select", "Intermediate")
@@ -393,18 +408,51 @@ with st.container():
 # ==========================================================
 # 4. CALCULATIONS
 # ==========================================================
-total_drop = calc_lr_start * (prog_pct / 100)
+# Without real kinematics, build the curve from average leverage and the category progression
+curve_start_lr = calc_lr_start if adv_kinematics else start_leverage_from_average(travel_mm / stroke_mm, prog_pct)
 if sag_lr is not None:
     effective_lr = sag_lr
-elif adv_kinematics:
-    effective_lr = calc_lr_start - (total_drop * (target_sag / 100))
 else:
-    effective_lr = travel_mm / stroke_mm
+    effective_lr = leverage_at_sag(curve_start_lr, prog_pct, target_sag)
 eff_rider_kg = rider_kg + (gear_kg * COUPLING_COEFFS[category])
 
 rear_load_lbs = max(0, (sprung_mass_kg * (final_bias_calc / 100))) * KG_TO_LB
 raw_rate = (rear_load_lbs * effective_lr) / (stroke_mm * (target_sag / 100) * MM_TO_IN) if stroke_mm > 0 else 0
 if spring_type_sel == "Progressive Spring": raw_rate *= PROGRESSIVE_CORRECTION_FACTOR
+
+# --- CURRENT SPRING CHECK (OPTIONAL) ---
+st.header("5. Already Have a Spring? (Optional)")
+measured_rate = None
+if st.checkbox("I know my current spring and measured sag"):
+    st.caption(
+        "Measure the shock eye to eye with the rear wheel off the ground, then again sitting on the bike in full kit. "
+        "The difference is your sag. Works for linear springs only."
+    )
+    col_m1, col_m2, col_m3 = st.columns(3)
+    with col_m1:
+        own_rate = st.number_input("Current Spring (lbs/in)", 100, 1000, value=None, step=5, placeholder="e.g. 400")
+    with col_m2:
+        if unit_len == "Inches (\")":
+            own_sag_in = st.number_input("Measured Shock Sag (in)", 0.05, float(stroke_mm * MM_TO_IN), value=None, step=0.05, format="%0.2f")
+            own_sag_mm = own_sag_in * IN_TO_MM if own_sag_in is not None else None
+        else:
+            own_sag_mm = st.number_input("Measured Shock Sag (mm)", 1.0, float(stroke_mm), value=None, step=0.5, format="%0.1f")
+    with col_m3:
+        own_turns = st.number_input("Preload When Measured (turns)", 0.0, 6.0, 0.0, 0.5, format="%0.1f", help="Counted from where the collar just touches the spring. Assumes 1 mm per turn.")
+
+    if own_rate is not None and own_sag_mm is not None and curve_start_lr > 0:
+        own_sag_pct = own_sag_mm / stroke_mm * 100
+        lr_correction = leverage_at_sag(curve_start_lr, prog_pct, target_sag) / leverage_at_sag(curve_start_lr, prog_pct, own_sag_pct)
+        measured_rate = rate_from_measured_sag(own_rate, own_sag_mm, own_turns * 1.0, stroke_mm * target_sag / 100, lr_correction)
+        col_o1, col_o2 = st.columns(2)
+        col_o1.metric("Your measured sag", f"{own_sag_pct:.1f}%")
+        col_o2.metric(f"Spring for {target_sag:.1f}% sag", f"{int(round(measured_rate))} lbs/in")
+        if not 15 <= own_sag_pct <= 50:
+            st.warning("That sag is unusual. Please measure it again before buying a spring.")
+        elif raw_rate > 0 and abs(measured_rate / raw_rate - 1) > 0.10:
+            st.warning(f"The calculator estimates {int(raw_rate)} lbs/in, more than 10% away. Measure twice. If the sag is right, trust this result over the estimate.")
+        elif raw_rate > 0:
+            st.success(f"This agrees with the calculator's estimate of {int(raw_rate)} lbs/in.")
 
 # ==========================================================
 # 5. RESULTS
@@ -419,7 +467,9 @@ if raw_rate > 0:
     sag_display = sag_val if unit_len == "Millimetres (mm)" else sag_val * MM_TO_IN
     res_c2.metric("Target Sag", f"{target_sag:.1f}% ({sag_display:.2f} {u_len_label})")
 
-    lr_source = "entered by you" if sag_lr is not None else "estimated"
+    if sag_lr is not None: lr_source = "entered by you"
+    elif adv_kinematics: lr_source = "estimated from start leverage and progression"
+    else: lr_source = f"estimated from travel, stroke and typical {category} progression"
     st.caption(f"Leverage used at sag: {effective_lr:.2f} ({lr_source})")
 
     current_rate = int(round(raw_rate / 25) * 25)
@@ -524,6 +574,9 @@ if raw_rate > 0:
         pdf.cell(200, 8, f"Leverage at sag: {effective_lr:.2f} ({'entered' if sag_lr is not None else 'estimated'})", ln=True)
         pdf.cell(200, 8, f"Mathematical Baseline: {int(raw_rate)} lbs/in", ln=True)
         
+        if measured_rate is not None:
+            pdf.cell(200, 8, f"From measured sag: {int(round(measured_rate))} lbs/in (current spring {own_rate} lbs/in at {own_sag_pct:.1f}% sag)", ln=True)
+
         pdf.ln(5); pdf.set_font("Arial", 'B', 12); pdf.cell(200, 10, "2. Setup Guide", ln=True)
         pdf.set_font("Arial", size=10); pdf.cell(200, 8, f"Spring Type: {spring_type_sel}", ln=True)
         
